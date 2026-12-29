@@ -1,12 +1,11 @@
-# plant-esefolgas
-Controlo em qualquer lugar meus dias de folgas e plantões para organizar eventos
-
 <!DOCTYPE html>
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" href="data:," />
   <title>Escala de Plantões e Folgas — 2027</title>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <style>
     :root {
       --bg: #0b1020;
@@ -70,6 +69,12 @@ Controlo em qualquer lugar meus dias de folgas e plantões para organizar evento
       color: #86edb6;
       font-size: .9rem;
       white-space: nowrap;
+    }
+
+    .status.error {
+      background: rgba(232, 88, 88, .15);
+      border-color: rgba(232, 88, 88, .4);
+      color: #ffaaaa;
     }
 
     .toolbar {
@@ -289,7 +294,7 @@ Controlo em qualquer lugar meus dias de folgas e plantões para organizar evento
           <strong>folga</strong>, <strong>plantão</strong>, <strong>troca</strong> e <strong>sem marcação</strong>.
         </p>
       </div>
-      <div class="status" id="saveStatus">Salvamento local ativo</div>
+      <div class="status" id="saveStatus">Conectando ao Supabase...</div>
     </header>
 
     <section class="toolbar">
@@ -313,13 +318,23 @@ Controlo em qualquer lugar meus dias de folgas e plantões para organizar evento
     <section class="months" id="months"></section>
 
     <footer>
-      As alterações ficam salvas localmente neste navegador até conectarmos ao Supabase.
+      Sincronizado na nuvem via Supabase — acesse de qualquer dispositivo.
     </footer>
   </main>
 
   <div class="toast" id="toast"></div>
 
   <script>
+    // =========================================================
+    // COLE SUAS CREDENCIAIS DO SUPABASE AQUI
+    // =========================================================
+    const SUPABASE_URL = "https://SEU-PROJETO.supabase.co";
+    const SUPABASE_ANON_KEY = "sb_publishable_Wi9OQ_AcyG2SxZ8Ae0IReQ_OymIsC5Y";
+    const TABLE_NAME = "escala_2027";
+    // =========================================================
+
+    const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
     const YEAR = 2027;
     const START_MONTH = 0; // Janeiro
     const END_MONTH = 11;  // Dezembro
@@ -331,21 +346,71 @@ Controlo em qualquer lugar meus dias de folgas e plantões para organizar evento
     ];
     const weekdays = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
 
-    let schedule = loadSchedule();
+    let schedule = {};
 
-    function loadSchedule() {
-      try {
-        return JSON.parse(localStorage.getItem(STORAGE_KEY)) || {};
-      } catch {
-        return {};
-      }
+    function setStatus(text, isError = false) {
+      const status = document.getElementById("saveStatus");
+      status.textContent = text;
+      status.classList.toggle("error", isError);
     }
 
-    function saveSchedule() {
+    async function loadScheduleFromCloud() {
+      setStatus("Carregando escala...");
+      const { data, error } = await sb
+        .from(TABLE_NAME)
+        .select("data, status");
+
+      if (error) {
+        console.error("Erro ao carregar do Supabase:", error);
+        setStatus("Erro ao conectar na nuvem", true);
+        showToast("Erro ao carregar dados do Supabase.");
+        try {
+          schedule = JSON.parse(localStorage.getItem(STORAGE_KEY)) || {};
+        } catch {
+          schedule = {};
+        }
+        return;
+      }
+
+      schedule = {};
+      (data || []).forEach(row => {
+        if (row.data && row.status) {
+          schedule[row.data] = row.status;
+        }
+      });
+
       localStorage.setItem(STORAGE_KEY, JSON.stringify(schedule));
-      const status = document.getElementById("saveStatus");
-      status.textContent = "Alterações salvas";
-      setTimeout(() => status.textContent = "Salvamento local ativo", 1200);
+      setStatus("Nuvem sincronizada");
+    }
+
+    async function syncDayToCloud(dateKey, newState) {
+      setStatus("Salvando...");
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(schedule));
+
+      let error = null;
+
+      if (newState) {
+        const res = await sb
+          .from(TABLE_NAME)
+          .upsert({ data: dateKey, status: newState }, { onConflict: "data" });
+        error = res.error;
+      } else {
+        const res = await sb
+          .from(TABLE_NAME)
+          .delete()
+          .eq("data", dateKey);
+        error = res.error;
+      }
+
+      if (error) {
+        console.error("Erro ao salvar no Supabase:", error);
+        setStatus("Falha ao salvar na nuvem", true);
+        showToast("Erro ao salvar na nuvem!");
+        return;
+      }
+
+      setStatus("Salvo na nuvem");
+      setTimeout(() => setStatus("Nuvem sincronizada"), 1200);
     }
 
     function keyFor(month, day) {
@@ -415,7 +480,7 @@ Controlo em qualquer lugar meus dias de folgas e plantões para organizar evento
 
           applyState(dayEl, schedule[dateKey]);
 
-          const changeDay = () => {
+          const changeDay = async () => {
             const newState = nextStatus(schedule[dateKey]);
 
             if (newState) {
@@ -425,8 +490,8 @@ Controlo em qualquer lugar meus dias de folgas e plantões para organizar evento
             }
 
             applyState(dayEl, newState);
-            saveSchedule();
             updateMonthCount(month);
+            await syncDayToCloud(dateKey, newState);
           };
 
           dayEl.addEventListener("click", changeDay);
@@ -494,9 +559,22 @@ Controlo em qualquer lugar meus dias de folgas e plantões para organizar evento
       setTimeout(() => toast.classList.remove("show"), 1800);
     }
 
-    document.getElementById("clearBtn").addEventListener("click", () => {
-      const confirmed = confirm("Deseja apagar todas as marcações de 2027?");
+    document.getElementById("clearBtn").addEventListener("click", async () => {
+      const confirmed = confirm("Deseja apagar todas as marcações de 2027 na nuvem?");
       if (!confirmed) return;
+
+      setStatus("Limpando...");
+      const { error } = await sb
+        .from(TABLE_NAME)
+        .delete()
+        .like("data", `${YEAR}-%`);
+
+      if (error) {
+        console.error(error);
+        setStatus("Erro ao limpar", true);
+        showToast("Erro ao apagar registros no Supabase.");
+        return;
+      }
 
       Object.keys(schedule).forEach(key => {
         if (key.startsWith(`${YEAR}-`)) {
@@ -504,8 +582,9 @@ Controlo em qualquer lugar meus dias de folgas e plantões para organizar evento
         }
       });
 
-      saveSchedule();
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(schedule));
       render();
+      setStatus("Nuvem sincronizada");
       showToast("Marcações de 2027 removidas.");
     });
 
@@ -537,7 +616,7 @@ Controlo em qualquer lugar meus dias de folgas e plantões para organizar evento
 
       const reader = new FileReader();
 
-      reader.onload = () => {
+      reader.onload = async () => {
         try {
           const data = JSON.parse(reader.result);
           const importedSchedule = data.schedule || data;
@@ -546,12 +625,28 @@ Controlo em qualquer lugar meus dias de folgas e plantões para organizar evento
             throw new Error("Formato inválido");
           }
 
+          const rows = Object.entries(importedSchedule)
+            .filter(([k, v]) => k && v)
+            .map(([data, status]) => ({ data, status }));
+
+          if (rows.length > 0) {
+            setStatus("Importando para nuvem...");
+            const { error } = await sb
+              .from(TABLE_NAME)
+              .upsert(rows, { onConflict: "data" });
+
+            if (error) throw error;
+          }
+
           schedule = { ...schedule, ...importedSchedule };
-          saveSchedule();
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(schedule));
           render();
-          showToast("Backup importado com sucesso.");
-        } catch {
-          alert("Não foi possível importar o arquivo. Use um backup JSON gerado por esta página.");
+          setStatus("Nuvem sincronizada");
+          showToast("Backup importado e salvo na nuvem!");
+        } catch (err) {
+          console.error(err);
+          setStatus("Erro na importação", true);
+          alert("Não foi possível importar o arquivo ou salvar no Supabase.");
         } finally {
           event.target.value = "";
         }
@@ -560,7 +655,10 @@ Controlo em qualquer lugar meus dias de folgas e plantões para organizar evento
       reader.readAsText(file);
     });
 
-    render();
+    (async function init() {
+      await loadScheduleFromCloud();
+      render();
+    })();
   </script>
 </body>
 </html>
